@@ -1,9 +1,12 @@
 from urllib.parse import parse_qs, urlparse
 
+import json
 from bs4 import BeautifulSoup
+from lzstring import LZString
 
 import main
-from src.immo_data import ReportType
+from src.immo_data import ImmoData, ReportType
+from src.immo_platform import ImmoPlatform
 import src.immoscout as immoscout
 import src.immowelt as immowelt
 import src.vr_immobilien as vr
@@ -532,3 +535,232 @@ def test_vr_immobilien_was_blocked_false_on_success(monkeypatch):
     monkeypatch.setattr(vr, "driver", None)
     vr.get_vr_immobilien_results()
     assert vr.was_blocked is False
+
+
+def _make_scout_card(facts, obid="1", title="Scout Title", address="36043 Fulda"):
+    """Key facts are rendered as dl/dd pairs, as IS24 does since the 2026 redesign."""
+    fact_html = "".join(
+        f'<dl class="display-inline"><dd class="display-inline font-body-medium-bold '
+        f'color-text-default">{fact}</dd></dl>'
+        for fact in facts
+    )
+    return f"""
+    <div class="listing-card" data-obid="{obid}">
+      <a href="/expose/{obid}"></a>
+      <h2 data-testid="headline">{title}</h2>
+      <span data-testid="hybridViewAddress">{address}</span>
+      {fact_html}
+    </div>
+    """
+
+
+def test_immoscout_get_immo_data_parses_current_markup():
+    listing_html = _make_scout_card(
+        ["579.000 €", "183 m²", "5 Zi.", "881 m²"],
+        obid="171048381",
+        title="(1/3) Idyllischer Bungalow",
+        address="Künzell, Fulda (Kreis)",
+    )
+    listing_tag = BeautifulSoup(listing_html, "html.parser").div
+
+    data = immoscout._get_immo_data(ReportType.HOUSE, listing_tag)
+
+    assert data.title == "Idyllischer Bungalow"
+    assert data.price == 579000.0
+    assert data.living_area == 183.0
+    assert data.land_area == 881.0
+    assert data.location == "Künzell, Fulda (Kreis)"
+    assert data.link.endswith("/expose/171048381")
+
+
+def test_immoscout_get_immo_data_parses_land_card():
+    listing_tag = BeautifulSoup(
+        _make_scout_card(["149.000 €", "720 m²"]), "html.parser"
+    ).div
+
+    data = immoscout._get_immo_data(ReportType.LAND, listing_tag)
+
+    assert data.price == 149000.0
+    assert data.living_area is None
+    assert data.land_area == 720.0
+
+
+def test_immoscout_get_immo_data_ignores_placeholder_cards():
+    listing_tag = BeautifulSoup('<div class="listing-card"></div>', "html.parser").div
+
+    assert immoscout._get_immo_data(ReportType.HOUSE, listing_tag) is None
+
+
+def test_immoscout_get_immo_data_ignores_price_per_square_meter_as_area():
+    listing_tag = BeautifulSoup(
+        _make_scout_card(["1.450 € / m²", "720 m²"]), "html.parser"
+    ).div
+
+    data = immoscout._get_immo_data(ReportType.LAND, listing_tag)
+
+    assert data.price == 1450.0
+    assert data.land_area == 720.0
+
+
+def _make_listing(title, price="100.000 €"):
+    return ImmoData(
+        title=title, price=price, living_area="100 m²", land_area="500 m²",
+        link=f"http://example.com/{title}", type=ReportType.HOUSE, distance=None,
+    )
+
+
+def _make_partially_blocked_get_results(blocked_module, house_listings):
+    def fake_get_results_of_type(type):
+        if type == ReportType.LAND:
+            raise blocked_module._BlockedException()
+        return house_listings
+
+    return fake_get_results_of_type
+
+
+def test_immoscout_keeps_house_results_when_lands_are_blocked(monkeypatch):
+    houses = [_make_listing("House A")]
+    monkeypatch.setattr(
+        immoscout, "_get_results_of_type",
+        _make_partially_blocked_get_results(immoscout, houses),
+    )
+    monkeypatch.setattr(immoscout, "driver", None)
+
+    house_results, land_results = immoscout.get_immoscout_results()
+
+    assert house_results == houses
+    assert land_results == []
+    assert immoscout.was_blocked is True
+
+
+def test_kleinanzeigen_keeps_house_results_when_lands_are_blocked(monkeypatch):
+    houses = [_make_listing("House A")]
+    monkeypatch.setattr(
+        kleinanzeigen, "_get_results_of_type",
+        _make_partially_blocked_get_results(kleinanzeigen, houses),
+    )
+    monkeypatch.setattr(kleinanzeigen, "driver", None)
+
+    house_results, land_results = kleinanzeigen.get_kleinanzeigen_results()
+
+    assert house_results == houses
+    assert land_results == []
+    assert kleinanzeigen.was_blocked is True
+
+
+def test_kleinanzeigen_land_results_use_the_list_page_area(monkeypatch):
+    page = BeautifulSoup(_make_list_page_html(has_next=False), "html.parser")
+
+    def fail_on_detail_page(_listing):
+        raise AssertionError("land listings must not open detail pages")
+
+    monkeypatch.setattr(
+        kleinanzeigen, "_get_url_without_page", lambda _type: "http://example.com/page$$$"
+    )
+    monkeypatch.setattr(kleinanzeigen, "_get_soup", lambda *_args: page)
+    monkeypatch.setattr(kleinanzeigen, "_get_listing_soup", fail_on_detail_page)
+
+    results = kleinanzeigen._get_results_of_type(ReportType.LAND)
+
+    assert [listing.land_area for listing in results] == [120.0]
+    assert [listing.living_area for listing in results] == [None]
+
+
+def test_kleinanzeigen_detail_pages_are_optional(monkeypatch):
+    monkeypatch.delenv("KLEINANZEIGEN_DETAIL_PAGES", raising=False)
+    assert kleinanzeigen._uses_detail_pages(ReportType.HOUSE) is True
+    assert kleinanzeigen._uses_detail_pages(ReportType.LAND) is False
+
+    monkeypatch.setenv("KLEINANZEIGEN_DETAIL_PAGES", "false")
+    assert kleinanzeigen._uses_detail_pages(ReportType.HOUSE) is False
+
+
+def _make_immowelt_page_html():
+    page_props = {
+        "classifieds": ["c1"],
+        "classifiedsData": {
+            "c1": {
+                "hardFacts": {
+                    "title": "ImmoWelt Listing",
+                    "price": {"ariaLabel": "150000 €"},
+                    "facts": [{"type": "livingSpace", "splitValue": "130"}],
+                },
+                "url": "https://www.immowelt.de/expose/abc123",
+            }
+        },
+        "totalCount": 1,
+    }
+    serp = LZString().compressToBase64(json.dumps({"pageProps": page_props}))
+    payload = json.dumps(json.dumps({"data": {"classified-serp-init-data": serp}}))[1:-1]
+    return f'<html><body><script id="__UFRN_FETCHER__">JSON.parse("{payload}");</script></body></html>'
+
+
+def test_immowelt_get_page_data_extracts_results_from_page_html():
+    page_data = immowelt._get_page_data(_make_immowelt_page_html())
+
+    assert page_data["totalCount"] == 1
+    assert page_data["classifieds"] == ["c1"]
+
+
+def test_immowelt_get_page_data_returns_none_without_payload():
+    assert immowelt._get_page_data("<html><body>captcha</body></html>") is None
+
+
+def test_immowelt_get_url_for_type(monkeypatch):
+    monkeypatch.setattr(immowelt, "_resolved_location", "AD08DE2812")
+    monkeypatch.setattr(immowelt, "_resolved_coords", None)
+    monkeypatch.delenv("RADIUS", raising=False)
+
+    url = immowelt._get_url_for_type(ReportType.LAND, 2)
+
+    assert "estateTypes=Plot" in url
+    assert "locations=AD08DE2812" in url
+    assert url.endswith("page=2")
+
+
+def test_immowelt_keeps_house_results_when_lands_are_blocked(monkeypatch):
+    houses = [_make_listing("House A")]
+    monkeypatch.setattr(
+        immowelt, "_get_results_of_type",
+        _make_partially_blocked_get_results(immowelt, houses),
+    )
+    monkeypatch.setattr(immowelt, "driver", None)
+
+    house_results, land_results = immowelt.get_immowelt_results()
+
+    assert house_results == houses
+    assert land_results == []
+    assert immowelt.was_blocked is True
+
+
+def test_get_results_keeps_other_platforms_when_one_fails(monkeypatch):
+    seen_price = {"value": 100000}
+
+    def fake_get_result_for_platform(platform):
+        if platform == ImmoPlatform.IMMOSCOUT:
+            raise ValueError("A captive portal is intercepting network traffic")
+        # distinct prices, otherwise the cross-platform deduplication collapses them
+        seen_price["value"] += 100000
+        return [_make_listing(f"House {platform.name}", f"{seen_price['value']} €")], []
+
+    monkeypatch.setattr(main, "_get_result_for_platform", fake_get_result_for_platform)
+
+    houses, lands = main._get_results()
+
+    expected = {p.name for p in ImmoPlatform if p is not ImmoPlatform.IMMOSCOUT}
+    assert {listing.title.replace("House ", "") for listing in houses} == expected
+    assert lands == set()
+
+
+def test_immowelt_is_skipped_when_location_cannot_be_resolved(monkeypatch):
+    def fail_to_resolve(_location):
+        raise ValueError("A captive portal is intercepting network traffic")
+
+    monkeypatch.setattr(immowelt, "_resolved_location", None)
+    monkeypatch.setattr(immowelt, "_resolve_location", fail_to_resolve)
+    monkeypatch.setattr(immowelt, "driver", None)
+
+    houses, lands = immowelt.get_immowelt_results()
+
+    assert houses == []
+    assert lands == []

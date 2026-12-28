@@ -1,3 +1,5 @@
+import os
+import random
 import re
 import time
 from typing import Optional
@@ -11,6 +13,10 @@ from src.immo_platform import ImmoPlatform
 BASE_URL = "https://www.kleinanzeigen.de"
 URL = f"{BASE_URL}/+++/***/preis::###$$$/anzeige:angebote/c20^^^l4619r§§§"
 
+# Only houses need the detail page (for the plot area); for land the list page already
+# shows the plot size, and every detail page is one more request against the rate limit.
+_USES_DETAIL_PAGES = {ReportType.HOUSE: True, ReportType.LAND: False}
+
 driver = None
 was_blocked = False
 
@@ -22,19 +28,26 @@ class _BlockedException(Exception):
 def get_kleinanzeigen_results():
     global driver, was_blocked
     was_blocked = False
+    listings = {ReportType.HOUSE: [], ReportType.LAND: []}
     try:
-        house_listings = _get_results_of_type(ReportType.HOUSE)
-        land_listings = _get_results_of_type(ReportType.LAND)
+        for type, label in ((ReportType.HOUSE, "houses"), (ReportType.LAND, "lands")):
+            try:
+                listings[type] = _get_results_of_type(type)
+            except _BlockedException:
+                # Nothing could be loaded at all: the session is spent, retrying with the
+                # other estate type would just hit the same wall.
+                was_blocked = True
+                print(
+                    f"Kleinanzeigen blocked while loading {label} — run "
+                    "'python main.py --setup kleinanzeigen' to refresh session"
+                )
+                break
         if driver is not None:
             browser.save_cookies(driver, "kleinanzeigen")
-        return house_listings, land_listings
-    except _BlockedException:
-        was_blocked = True
-        print("Kleinanzeigen blocked — run 'python main.py --setup kleinanzeigen' to refresh session")
-        return [], []
+        return listings[ReportType.HOUSE], listings[ReportType.LAND]
     finally:
         if driver is not None:
-            driver.quit()
+            browser.close_driver(driver)
             driver = None
 
 
@@ -67,14 +80,15 @@ def _get_results_of_type(type: ReportType):
         new_listings = soup.find_all("article", attrs={"data-adid": True})
         listings += new_listings
         print(len(new_listings))
-        if soup.find("a", {"aria-label": "Nächste"}) is None:
+        if not new_listings or soup.find("a", {"aria-label": "Nächste"}) is None:
             break
         index += 1
     results = []
     detail_page_blocked = False
+    use_detail_pages = _uses_detail_pages(type)
     for listing in listings:
         detail_soup = None
-        if not detail_page_blocked:
+        if use_detail_pages and not detail_page_blocked:
             try:
                 detail_soup = _get_listing_soup(listing)
             except _BlockedException:
@@ -86,10 +100,23 @@ def _get_results_of_type(type: ReportType):
     return results
 
 
+def _uses_detail_pages(type: ReportType) -> bool:
+    """Whether to open every listing's detail page.
+
+    The detail pages are only read for the plot area of houses. They are also what gets
+    the session rate limited, so they can be switched off entirely with
+    KLEINANZEIGEN_DETAIL_PAGES=false.
+    """
+    if os.getenv("KLEINANZEIGEN_DETAIL_PAGES", "true").lower() == "false":
+        return False
+    return _USES_DETAIL_PAGES[type]
+
+
 def _get_listing_soup(listing):
     href = _get_href(listing)
     if href is None:
         return None
+    time.sleep(random.uniform(1, 3))
     return _get_soup(f"{BASE_URL}{href}", "h1, section, main")
 
 
@@ -125,12 +152,15 @@ def _get_immo_data(type: ReportType, listing) -> Optional[ImmoData]:
             price = price_el.get_text(strip=True)
         else:
             price = listing[1].find("h2", {"class": "boxedarticle--price"}).get_text(strip=True)
+        # the list page shows "180 m² · 7 Zi." for houses and the plot size for land
+        list_area = None
+        area_el = listing[0].find("p", class_=lambda c: c and "text-onSurfaceSubdued" in c and "font-strong" in c)
+        if area_el:
+            list_area = area_el.get_text(strip=True).split("·")[0].strip()
         living_area = None
         if type == ReportType.HOUSE:
-            area_el = listing[0].find("p", class_=lambda c: c and "text-onSurfaceSubdued" in c and "font-strong" in c)
-            if area_el:
-                living_area = area_el.get_text(strip=True).split("·")[0].strip()
-            elif listing[1]:
+            living_area = list_area
+            if not living_area and listing[1]:
                 try:
                     living_area = (
                         listing[1]
@@ -141,7 +171,9 @@ def _get_immo_data(type: ReportType, listing) -> Optional[ImmoData]:
                 except Exception:
                     pass
         land_area = None
-        if listing[1]:
+        if type == ReportType.LAND:
+            land_area = list_area
+        if not land_area and listing[1]:
             try:
                 land_area = (
                     listing[1]

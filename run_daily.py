@@ -6,6 +6,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import src.immoscout as immoscout
+import src.immowelt as immowelt
 import src.kleinanzeigen as kleinanzeigen
 import src.vr_immobilien as vr_immobilien
 from main import load_and_store_data
@@ -57,6 +58,7 @@ def main():
         name for name, mod in [
             ("kleinanzeigen", kleinanzeigen),
             ("immoscout", immoscout),
+            ("immowelt", immowelt),
             ("vr_immobilien", vr_immobilien),
         ]
         if mod.was_blocked

@@ -6,11 +6,17 @@ import re
 
 import requests
 from lzstring import LZString
+from selenium.webdriver.common.by import By
 
+import src.browser as browser
 from src.immo_data import ImmoData, ReportType
 
 BASE_URL = "https://www.immowelt.de"
 SEARCH_URL = f"{BASE_URL}/classified-search"
+
+# immowelt serves the serialized search results in this script tag; waiting for it means a
+# captcha interstitial (which has no payload) is reported as blocked rather than as empty
+_RESULT_SELECTOR = "script#__UFRN_FETCHER__"
 
 _ESTATE_TYPES = {
     ReportType.HOUSE: "House,Apartment",
@@ -26,6 +32,115 @@ _PLACE_ID_PREFIXES = ("POCODE", "AD08DE", "CITY", "MUNIC", "DISTRICT", "REGION",
 
 _resolved_location: str | None = None
 _resolved_coords: tuple[float, float] | None = None
+
+driver = None
+was_blocked = False
+
+
+class _BlockedException(Exception):
+    pass
+
+
+def get_immowelt_results():
+    global driver, was_blocked
+    was_blocked = False
+    listings = {ReportType.HOUSE: [], ReportType.LAND: []}
+    try:
+        for type, label in ((ReportType.HOUSE, "houses"), (ReportType.LAND, "lands")):
+            try:
+                listings[type] = _get_results_of_type(type)
+            except _BlockedException:
+                # Nothing could be loaded at all: the session is spent, retrying with the
+                # other estate type would just hit the same wall.
+                was_blocked = True
+                print(
+                    f"Immowelt blocked while loading {label} — run "
+                    "'python main.py --setup immowelt' to refresh session"
+                )
+                break
+        if driver is not None:
+            browser.save_cookies(driver, "immowelt")
+    except RuntimeError as e:
+        print(f"Immowelt scraper failed: {e}")
+    except ValueError as e:
+        # The location could not resolved, e.g. because a captive portal answers requests.
+        print(f"Immowelt skipped: {e}")
+    finally:
+        if driver is not None:
+            browser.close_driver(driver)
+            driver = None
+    return listings[ReportType.HOUSE], listings[ReportType.LAND]
+
+
+def _get_results_of_type(type: ReportType) -> list[ImmoData]:
+    listings = []
+    page = 1
+
+    while True:
+        url = _get_url_for_type(type, page)
+        print(url)
+
+        try:
+            page_data = _get_page_data(_get_html(url))
+        except (ValueError, TypeError) as e:
+            print(f"Immowelt: could not read the search results of page {page} ({e})")
+            break
+
+        if page_data is None:
+            break
+
+        classified_ids = page_data.get("classifieds", [])
+        classifieds_data = page_data.get("classifiedsData", {})
+
+        new_listings = [
+            _get_immo_data(type, classifieds_data[cid])
+            for cid in classified_ids
+            if cid in classifieds_data
+        ]
+        listings += [x for x in new_listings if x is not None]
+
+        total_count = page_data.get("totalCount", 0)
+        if len(listings) >= total_count or not classified_ids:
+            break
+        page += 1
+
+    return listings
+
+
+def get_setup_url() -> str:
+    return _get_url_for_type(ReportType.HOUSE, 1)
+
+
+def _get_url_for_type(type: ReportType, page: int) -> str:
+    _ensure_location_resolved()
+    return (
+        f"{SEARCH_URL}"
+        f"?distributionTypes=Buy,Buy_Auction,Compulsory_Auction"
+        f"&estateTypes={_ESTATE_TYPES[type]}"
+        f"&locations={_build_location_param(_resolved_location)}"
+        f"&page={page}"
+    )
+
+
+def _ensure_location_resolved() -> None:
+    global _resolved_location, _resolved_coords
+    if _resolved_location is None:
+        _resolved_location, _resolved_coords = _resolve_location(os.getenv("LOCATION", ""))
+
+
+def _get_html(url: str) -> str:
+    """Load a search page in the browser — immowelt answers plain requests with a captcha."""
+    global driver
+    if driver is None:
+        driver = browser.get_driver(headless=False)
+        browser.load_cookies(driver, "immowelt", BASE_URL)
+    try:
+        driver.get(url)
+    except Exception:
+        raise _BlockedException()
+    if not browser.wait_for_element(driver, By.CSS_SELECTOR, _RESULT_SELECTOR, timeout=60):
+        raise _BlockedException()
+    return driver.page_source
 
 
 def _encode_polyline(coords: list[tuple[float, float]]) -> str:
@@ -111,50 +226,6 @@ def _build_location_param(place_id: str) -> str:
     ).rstrip(b"=").decode()
 
 
-def get_immowelt_results():
-    return _get_results_of_type(ReportType.HOUSE), _get_results_of_type(ReportType.LAND)
-
-
-def _get_results_of_type(type: ReportType) -> list[ImmoData]:
-    global _resolved_location, _resolved_coords
-    if _resolved_location is None:
-        _resolved_location, _resolved_coords = _resolve_location(os.getenv("LOCATION", ""))
-
-    listings = []
-    page = 1
-
-    while True:
-        url = (
-            f"{SEARCH_URL}"
-            f"?distributionTypes=Buy,Buy_Auction,Compulsory_Auction"
-            f"&estateTypes={_ESTATE_TYPES[type]}"
-            f"&locations={_build_location_param(_resolved_location)}"
-            f"&page={page}"
-        )
-        print(url)
-
-        page_data = _get_page_data(url)
-        if page_data is None:
-            break
-
-        classified_ids = page_data.get("classifieds", [])
-        classifieds_data = page_data.get("classifiedsData", {})
-
-        new_listings = [
-            _get_immo_data(type, classifieds_data[cid])
-            for cid in classified_ids
-            if cid in classifieds_data
-        ]
-        listings += [x for x in new_listings if x is not None]
-
-        total_count = page_data.get("totalCount", 0)
-        if len(listings) >= total_count or not classified_ids:
-            break
-        page += 1
-
-    return listings
-
-
 def _resolve_location(location: str) -> tuple[str, tuple[float, float] | None]:
     """Return (place_id, coords) where coords is (lat, lng) or None.
 
@@ -209,17 +280,15 @@ def _slugify(text: str) -> str:
     return text
 
 
-def _get_page_data(url: str) -> dict | None:
-    response = requests.get(url, headers=_HEADERS, timeout=30)
-    if not response.ok:
-        return None
-
+def _get_page_data(html: str) -> dict | None:
+    """Extract the serialized search results from a search page's HTML."""
     m = re.search(
         r'<script[^>]*id="__UFRN_FETCHER__"[^>]*>(.*?)</script>',
-        response.text,
+        html,
         re.DOTALL,
     )
     if not m:
+        print("Immowelt: search payload not found — the page layout may have changed")
         return None
 
     inner = re.search(r'JSON\.parse\("(.+)"\);', m.group(1).strip(), re.DOTALL)
