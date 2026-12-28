@@ -60,10 +60,15 @@ def load_cookies(driver, platform_name: str, base_url: str) -> None:
 
 
 def save_cookies(driver, platform_name: str) -> None:
+    """Persist the session cookies; a browser that died mid-run must not lose the listings."""
+    try:
+        cookies = driver.get_cookies()
+    except Exception:
+        return
     _COOKIES_DIR.mkdir(exist_ok=True)
     cookie_file = _COOKIES_DIR / f"cookies_{platform_name}.json"
     with open(cookie_file, "w") as f:
-        json.dump(driver.get_cookies(), f)
+        json.dump(cookies, f)
 
 
 def wait_for_element(driver, by, name, timeout: int = 30) -> bool:
@@ -74,3 +79,11 @@ def wait_for_element(driver, by, name, timeout: int = 30) -> bool:
         return True
     except TimeoutException:
         return False
+
+
+def close_driver(driver) -> None:
+    """Quit the browser without letting a dying driver discard the scraped listings."""
+    try:
+        driver.quit()
+    except Exception:
+        pass

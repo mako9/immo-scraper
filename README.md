@@ -26,8 +26,21 @@ In terminal run:
 
 ### Manual steps
 
-immoscout.de has a captcha mechanism to avoid automated scraping. When running the scraping for immoscout a
-Chrome browser window opens where you have to solve the captcha once for the whole scraping process for immoscout.
+immoscout.de, immowelt.de and kleinanzeigen.de use bot protection to avoid automated scraping.
+The first run opens a Chrome window where you have to solve a captcha; the session cookies are
+saved to `~/.immo-scraper/cookies_<platform>.json` and reused afterwards. Solve them once for
+all platforms with:
+
+```poetry run python main.py --setup all```
+
+or for a single platform with `--setup immoscout`, `--setup immowelt`, `--setup kleinanzeigen`
+or `--setup vr_immobilien`. When a session expires in the middle of a run the scraper keeps the
+listings it already found and tells you which platform to re-authenticate.
+
+Kleinanzeigen is the most picky of them: it rate limits how many pages one session may open.
+Houses therefore read the plot size from the detail page of each listing, which is a lot of
+requests. If kleinanzeigen keeps blocking, set `KLEINANZEIGEN_DETAIL_PAGES=false` to skip those
+detail pages — everything except the plot size of house listings is still scraped.
 
 ## Daily run with email notification
 

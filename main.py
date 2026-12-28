@@ -10,14 +10,19 @@ truststore.inject_into_ssl()
 
 from src.immo_data import ImmoData
 from src.immo_platform import ImmoPlatform
-from src.immowelt import get_immowelt_results
+from src.immowelt import (
+    get_immowelt_results,
+    get_setup_url as _immowelt_setup_url,
+)
 from src.immoscout import get_immoscout_results, get_setup_url as _immoscout_setup_url
-from src.kleinanzeigen import get_kleinanzeigen_results, get_setup_url as _kleinanzeigen_setup_url
+from src.kleinanzeigen import (
+    get_kleinanzeigen_results,
+    get_setup_url as _kleinanzeigen_setup_url,
+)
 from src.vr_immobilien import get_vr_immobilien_results, get_setup_url as _vr_setup_url
 from src.sparkasse import get_sparkasse_results
 from src.rating import calculate_rating
 from src.xls import write_listings
-
 
 BLACKLISTED_KEYWORDS = ["Bien-Zenker", "Unser WOHLFÜHLSERVICE", "MASSA"]
 
@@ -32,6 +37,11 @@ _SETUP_PLATFORMS = {
         "url": "https://www.immobilienscout24.de",
         "setup_url_fn": _immoscout_setup_url,
         "env_key": "IMMOSCOUT_ENABLED",
+    },
+    "immowelt": {
+        "url": "https://www.immowelt.de",
+        "setup_url_fn": _immowelt_setup_url,
+        "env_key": "IMMOWELT_ENABLED",
     },
     "vr_immobilien": {
         "url": "https://v-r-immobilien.de",
@@ -48,6 +58,7 @@ _SETUP_PLATFORMS = {
 
 def _run_setup(platforms: list[str]) -> None:
     import src.browser as browser
+
     for platform in platforms:
         cfg = _SETUP_PLATFORMS[platform]
         print(f"Setting up {platform} — solve the captcha in the browser window.")
@@ -74,7 +85,9 @@ def _run_gmail_setup() -> None:
             "Download it from Google Cloud Console (OAuth client ID, Desktop app type) and save it there."
         )
 
-    flow = InstalledAppFlow.from_client_secrets_file(str(credentials_file), scopes=GMAIL_SCOPES)
+    flow = InstalledAppFlow.from_client_secrets_file(
+        str(credentials_file), scopes=GMAIL_SCOPES
+    )
     creds = flow.run_local_server(port=0)
 
     config_dir.mkdir(exist_ok=True)
@@ -104,7 +117,13 @@ def _get_results() -> tuple[set[ImmoData], set[ImmoData]]:
     house_listings = []
     land_listings = []
     for platform in ImmoPlatform:
-        houses, lands = _get_result_for_platform(platform)
+        try:
+            houses, lands = _get_result_for_platform(platform)
+        except Exception as e:
+            # One failing platform must not cost us the listings of all the others.
+            print(f"{platform.name} failed: {type(e).__name__}: {e}")
+            houses, lands = [], []
+        print(f"{platform.name}: Loaded {len(houses)} houses and {len(lands)} lands")
         house_listings += houses
         land_listings += lands
 
@@ -173,7 +192,7 @@ if __name__ == "__main__":
         "--setup",
         nargs="?",
         const="all",
-        choices=["immoscout", "vr_immobilien", "kleinanzeigen", "all"],
+        choices=["immoscout", "immowelt", "vr_immobilien", "kleinanzeigen", "all"],
         help="Run one-time captcha setup for a platform (or all enabled ones)",
     )
     parser.add_argument(
@@ -187,7 +206,11 @@ if __name__ == "__main__":
         _run_gmail_setup()
     elif args.setup:
         platforms = (
-            [p for p, cfg in _SETUP_PLATFORMS.items() if os.getenv(cfg["env_key"]) == "true"]
+            [
+                p
+                for p, cfg in _SETUP_PLATFORMS.items()
+                if os.getenv(cfg["env_key"]) == "true"
+            ]
             if args.setup == "all"
             else [args.setup]
         )

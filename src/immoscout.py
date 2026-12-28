@@ -1,4 +1,5 @@
 from typing import Optional
+import re
 from bs4 import BeautifulSoup
 from selenium.webdriver.common.by import By
 import src.browser as browser
@@ -8,6 +9,14 @@ from src.immo_platform import ImmoPlatform
 
 BASE_URL = "https://www.immobilienscout24.de"
 URL = "https://www.immobilienscout24.de/Suche/radius/+++?centerofsearchaddress=Fulda%20(Kreis);;;1276007005017;;***&geocoordinates=50.54398;9.7184;§§§.0&enteredFrom=one_step_search&pagenumber=$$$&price=-###"
+
+LISTINGS_PER_PAGE = 20
+# class of the key-fact values (price, areas); IS24 renamed font-bold -> font-body-medium-bold
+_FACT_CLASSES = ("font-body-medium-bold", "font-bold")
+# data-testid of the address line; IS24 renamed result-list-entry-address -> hybridViewAddress
+_ADDRESS_TEST_IDS = ("hybridViewAddress", "result-list-entry-address")
+
+_PICTURE_COUNTER_PATTERN = re.compile(r"^\(\d+\s*/\s*\d+\)\s*")
 
 driver = None
 was_blocked = False
@@ -20,22 +29,29 @@ class _BlockedException(Exception):
 def get_immoscout_results():
     global driver, was_blocked
     was_blocked = False
+    listings = {ReportType.HOUSE: [], ReportType.LAND: []}
     try:
-        house_listings = _get_results_of_type(ReportType.HOUSE)
-        land_listings = _get_results_of_type(ReportType.LAND)
+        for type, label in ((ReportType.HOUSE, "houses"), (ReportType.LAND, "lands")):
+            try:
+                listings[type] = _get_results_of_type(type)
+            except _BlockedException:
+                # Nothing could be loaded at all: the session is spent, retrying with the
+                # other estate type would just hit the same wall.
+                was_blocked = True
+                print(
+                    f"IS24 blocked while loading {label} — run "
+                    "'python main.py --setup immoscout' to refresh session"
+                )
+                break
         if driver is not None:
             browser.save_cookies(driver, "immoscout")
-        return house_listings, land_listings
-    except _BlockedException:
-        was_blocked = True
-        print("IS24 blocked — run 'python main.py --setup immoscout' to refresh session")
-        return [], []
+        return listings[ReportType.HOUSE], listings[ReportType.LAND]
     except RuntimeError as e:
         print(f"IS24 scraper failed: {e}")
-        return [], []
+        return listings[ReportType.HOUSE], listings[ReportType.LAND]
     finally:
         if driver is not None:
-            driver.quit()
+            browser.close_driver(driver)
             driver = None
 
 
@@ -55,10 +71,17 @@ def _get_results_of_type(type: ReportType) -> list[ImmoData]:
     while True:
         url = get_url_with_page(url_without_page, index)
         print(url)
-        soup = _get_soup(url, By.ID, "result-list-content")
-        new_listings = soup.find_all("div", {"class": "listing-card"})
+        try:
+            soup = _get_soup(url, By.ID, "result-list-content")
+        except _BlockedException:
+            if listings:
+                break
+            raise
+        new_listings = [
+            card for card in soup.find_all("div", {"class": "listing-card"}) if _get_headline(card)
+        ]
         listings += new_listings
-        if len(new_listings) < 20:
+        if len(new_listings) < LISTINGS_PER_PAGE:
             break
         index += 1
     return list(filter(lambda x: x is not None, map(lambda x: _get_immo_data(type, x), listings)))
@@ -78,20 +101,52 @@ def _get_soup(url, by, name):
     return BeautifulSoup(driver.page_source, "html.parser")
 
 
+def _get_headline(listing):
+    return listing.find("h2", {"data-testid": "headline"})
+
+
+def _get_facts(listing) -> list[str]:
+    """Key facts of a card (price, areas, rooms) in display order."""
+    for css_class in _FACT_CLASSES:
+        facts = listing.find_all("dd", class_=css_class)
+        if facts:
+            return [fact.get_text(" ", strip=True) for fact in facts]
+    return []
+
+
+def _is_price(fact: str) -> bool:
+    return "€" in fact
+
+
+def _is_area(fact: str) -> bool:
+    return "m²" in fact or "m2" in fact
+
+
+def _clean_title(headline) -> str:
+    """IS24 headlines are prefixed with the picture counter, e.g. "(1/3)..."."""
+    text = re.sub(r"\s+", " ", headline.get_text(" ", strip=True)).strip()
+    return _PICTURE_COUNTER_PATTERN.sub("", text).strip()
+
+
 def _get_immo_data(type, listing):
-    infos = listing.find_all("dd", {"class": "font-bold"})
-    if not infos:
+    headline = _get_headline(listing)
+    facts = _get_facts(listing)
+    href = _get_href(listing)
+    if headline is None or not facts or href is None:
         return None
-    price = infos[0].text.strip()
+    price = next((fact for fact in facts if _is_price(fact)), None)
+    areas = [fact for fact in facts if _is_area(fact) and not _is_price(fact)]
     living_area = None
+    land_area = None
     if type == ReportType.HOUSE:
-        living_area = infos[1].text.strip()
-        land_area = infos[3].text.strip() if len(infos) > 3 else None
+        # IS24 lists the living area before the plot area
+        living_area = areas[0] if areas else None
+        land_area = areas[1] if len(areas) > 1 else None
     else:
-        land_area = infos[1].text.strip()
+        land_area = areas[0] if areas else None
     return ImmoData(
-        link=BASE_URL + _get_href(listing),
-        title=listing.find("h2", {"data-testid": "headline"}).text.strip(),
+        link=BASE_URL + href,
+        title=_clean_title(headline),
         price=price,
         living_area=living_area,
         land_area=land_area,
@@ -102,13 +157,18 @@ def _get_immo_data(type, listing):
 
 
 def _get_location(listing) -> str | None:
-    elem = listing.find(attrs={"data-testid": "result-list-entry-address"})
-    if elem:
-        return elem.text.strip() or None
+    for test_id in _ADDRESS_TEST_IDS:
+        elem = listing.find(attrs={"data-testid": test_id})
+        if elem:
+            text = elem.text.strip()
+            if text:
+                return text
     return None
 
 
 def _get_href(listing) -> Optional[str]:
-    element = listing.find("a")
-    if element:
-        return element["href"]
+    for element in listing.find_all("a"):
+        href = element.get("href")
+        if href:
+            return href
+    return None
